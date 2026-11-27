@@ -74,3 +74,129 @@ def predict_window(window_features, feature_cols, scaler, s1_model, s2_model,
         category = str(s3_model.predict(X_s3)[0])
 
     return score, threshold, s1, s2, category
+
+
+# ==========================================================
+# Improved Stage 3 Production Pipeline
+# ==========================================================
+
+from scripts.stage3_inference import Stage3Inference
+from scripts.config import RAW_DIR, BEST_THRESHOLD
+
+
+@st.cache_resource
+def load_production_pipeline():
+
+    """Load the improved three-stage pipeline."""
+
+    iso = joblib.load(
+        MODEL_DIR / "isolation_forest.pkl"
+    )
+
+    scaler = joblib.load(
+        MODEL_DIR / "scaler.pkl"
+    )
+
+    rf = joblib.load(
+        MODEL_DIR / "rf_stage2.pkl"
+    )
+
+    stage3 = Stage3Inference()
+
+    return iso, scaler, rf, BEST_THRESHOLD, stage3
+
+
+@st.cache_data
+def load_replay_records():
+
+    """Load original official test records."""
+
+    records = pd.read_csv(
+        RAW_DIR / "UNSW_NB15_testing-set.csv"
+    ).reset_index(drop=True)
+
+    if len(records) != 82332:
+        raise ValueError(
+            "Unexpected official test record count."
+        )
+
+    return records
+
+
+def predict_production_window(
+    window_features,
+    feature_cols,
+    scaler,
+    s1_model,
+    s2_model,
+    stage3,
+    raw_records,
+    model_threshold=BEST_THRESHOLD
+):
+
+    """Run the improved three-stage pipeline."""
+
+    if len(window_features) != 1:
+        raise ValueError(
+            "Expected one parent window."
+        )
+
+    X = window_features[
+        feature_cols
+    ].to_numpy()
+
+    X_scaled = scaler.transform(X)
+
+    # Stage 1: Isolation Forest.
+
+    raw_score = float(
+        s1_model.decision_function(
+            X_scaled
+        )[0]
+    )
+
+    score = -raw_score
+
+    threshold = -model_threshold
+
+    s1 = int(
+        raw_score < model_threshold
+    )
+
+    # Stage 2: Random Forest.
+
+    s2 = 0
+
+    if s1 == 1:
+
+        s2 = int(
+            s2_model.predict(X)[0]
+        )
+
+    # Stage 3: Production XGBoost.
+
+    category = ""
+    confidence = None
+    stage3_result = None
+
+    if s2 == 1:
+
+        stage3_result = stage3.predict_window(
+            raw_records,
+            preprocessed=False,
+            confirmed_attack=True
+        )
+
+        category = stage3_result["category"]
+
+        confidence = stage3_result["confidence"]
+
+    return {
+        "score": score,
+        "threshold": threshold,
+        "stage1": s1,
+        "final": s2,
+        "category": category,
+        "confidence": confidence,
+        "stage3_result": stage3_result
+    }
